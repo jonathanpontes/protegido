@@ -1,437 +1,505 @@
-import React, { useEffect, useState, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  StyleSheet,
-  Text,
-  View,
-  FlatList,
-  TouchableOpacity,
-  TextInput,
-  Modal,
   Alert,
   AppState,
+  FlatList,
+  Modal,
   SafeAreaView,
-  StatusBar,
-  Platform,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
-import * as Clipboard from 'expo-clipboard';
+import { StatusBar } from 'expo-status-bar';
+import * as LocalAuthentication from 'expo-local-authentication';
+import * as SecureStore from 'expo-secure-store';
+import * as SQLite from 'expo-sqlite';
 import * as Crypto from 'expo-crypto';
+import * as ScreenCapture from 'expo-screen-capture';
+import * as Clipboard from 'expo-clipboard';
 import {
-  initDatabase,
-  getAllCredentials,
-  insertCredential,
-  updateCredential,
-  deleteCredential,
-  CredentialRecord,
-  Category,
-} from './src/database/db';
-import { authenticateBiometrics } from './src/security/biometrics';
-import { encryptPassword, decryptPassword } from './src/security/crypto';
+  bytesToHex,
+  decryptString,
+  encryptString,
+  generateStrongPassword,
+} from './src/security/cryptoEngine';
+import { AUTHOR_METADATA, getBuildWatermark } from './src/security/authorSignature';
+import { CATEGORY_CONFIG, CategoryType, VaultPayload } from './src/types/vault';
+import { exportEncryptedBackup, importEncryptedBackup } from './src/utils/backupService';
 
-const CATEGORIES: Category[] = ['Banco', 'E-mail', 'Outros'];
+const KEYSTORE_ALIAS = 'cofre_offline_master_key_v1';
+const DAYS_180_MS = 180 * 24 * 60 * 60 * 1000;
+
+interface DecryptedRow {
+  id: string;
+  payload: VaultPayload;
+}
 
 export default function App() {
-  const [isUnlocked, setIsUnlocked] = useState(false);
-  const [credentials, setCredentials] = useState<CredentialRecord[]>([]);
+  const [isLocked, setIsLocked] = useState(true);
+  const [records, setRecords] = useState<DecryptedRow[]>([]);
+  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
   const [search, setSearch] = useState('');
-  const [filterCategory, setFilterCategory] = useState<'Todos' | Category>('Todos');
-  const [revealedPasswords, setRevealedPasswords] = useState<Record<number, string>>({});
+  const [selectedFilter, setSelectedFilter] = useState<CategoryType | 'todos'>('todos');
 
-  const [modalVisible, setModalVisible] = useState(false);
-  const [editingItem, setEditingItem] = useState<CredentialRecord | null>(null);
+  const [editorVisible, setEditorVisible] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [category, setCategory] = useState<CategoryType>('email');
   const [title, setTitle] = useState('');
-  const [category, setCategory] = useState<Category>('Banco');
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
-  const [notes, setNotes] = useState('');
+  const [fields, setFields] = useState<Record<string, string>>({});
 
-  const hideTimers = useRef<Record<number, ReturnType<typeof setTimeout>>>({});
+  const [backupModal, setBackupModal] = useState<'export' | 'import' | null>(null);
+  const [backupPassword, setBackupPassword] = useState('');
 
+  const masterKeyRef = useRef<string | null>(null);
+  const dbRef = useRef<SQLite.SQLiteDatabase | null>(null);
+  const clipboardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const lockVault = () => {
+    masterKeyRef.current = null;
+    setRevealedIds({});
+    setRecords([]);
+    setEditorVisible(false);
+    setBackupModal(null);
+    setBackupPassword('');
+    setIsLocked(true);
+  };
+
+  // 1. Bloqueia prints de tela e prévia no carrossel de apps recentes (FLAG_SECURE)
   useEffect(() => {
-    initDatabase();
-    handleUnlock();
-
-    const subscription = AppState.addEventListener('change', (nextState) => {
-      if (nextState !== 'active') {
-        setIsUnlocked(false);
-        setRevealedPasswords({});
-        setModalVisible(false);
-      }
-    });
-
-    return () => {
-      subscription.remove();
-      Object.values(hideTimers.current).forEach(clearTimeout);
-    };
+    ScreenCapture.preventScreenCaptureAsync();
   }, []);
 
-  const loadVault = () => {
-    setCredentials(getAllCredentials());
+  // 2. Bloqueio automático ao trocar de aba / minimizar o aplicativo
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState !== 'active') {
+        lockVault();
+      }
+    });
+    return () => sub.remove();
+  }, []);
+
+  const getDb = async () => {
+    if (!dbRef.current) {
+      const db = await SQLite.openDatabaseAsync('cofre_offline.db');
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS vault_items (
+          id TEXT PRIMARY KEY NOT NULL,
+          encrypted_data TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      dbRef.current = db;
+    }
+    return dbRef.current;
   };
 
+  // 3. Biometria obrigatória no login / desbloqueio
   const handleUnlock = async () => {
-    const ok = await authenticateBiometrics('Desbloquear Cofre de Senhas');
-    if (ok) {
-      loadVault();
-      setIsUnlocked(true);
-    }
-  };
+    const auth = await LocalAuthentication.authenticateAsync({
+      promptMessage: 'Desbloquear Cofre Offline',
+      cancelLabel: 'Cancelar',
+      disableDeviceFallback: false,
+    });
 
-  const handleToggleReveal = async (item: CredentialRecord) => {
-    if (revealedPasswords[item.id]) {
-      setRevealedPasswords((prev) => {
-        const copy = { ...prev };
-        delete copy[item.id];
-        return copy;
+    if (!auth.success) return;
+
+    let keyHex = await SecureStore.getItemAsync(KEYSTORE_ALIAS);
+    if (!keyHex) {
+      keyHex = bytesToHex(Crypto.getRandomBytes(64));
+      await SecureStore.setItemAsync(KEYSTORE_ALIAS, keyHex, {
+        keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
       });
-      return;
     }
 
-    const ok = await authenticateBiometrics(`Visualizar senha: ${item.title}`);
-    if (!ok) return;
-
-    const plain = await decryptPassword(item.encrypted_password);
-    setRevealedPasswords((prev) => ({ ...prev, [item.id]: plain }));
-
-    if (hideTimers.current[item.id]) clearTimeout(hideTimers.current[item.id]);
-    hideTimers.current[item.id] = setTimeout(() => {
-      setRevealedPasswords((prev) => {
-        const copy = { ...prev };
-        delete copy[item.id];
-        return copy;
-      });
-    }, 15000);
+    masterKeyRef.current = keyHex;
+    await loadAllRecords(keyHex);
+    setIsLocked(false);
   };
 
-  const handleCopyPassword = async (item: CredentialRecord) => {
-    const ok = await authenticateBiometrics(`Copiar senha: ${item.title}`);
-    if (!ok) return;
-
-    const plain = await decryptPassword(item.encrypted_password);
-    await Clipboard.setStringAsync(plain);
-    Alert.alert('Copiado', `Senha de "${item.title}" copiada para a área de transferência.`);
-  };
-
-  const openCreateModal = () => {
-    setEditingItem(null);
-    setTitle('');
-    setCategory('Banco');
-    setUsername('');
-    setPassword('');
-    setNotes('');
-    setModalVisible(true);
-  };
-
-  const openEditModal = async (item: CredentialRecord) => {
-    const ok = await authenticateBiometrics(`Acessar edição: ${item.title}`);
-    if (!ok) return;
-
-    const plain = await decryptPassword(item.encrypted_password);
-    setEditingItem(item);
-    setTitle(item.title);
-    setCategory(item.category);
-    setUsername(item.username);
-    setPassword(plain);
-    setNotes(item.notes);
-    setModalVisible(true);
-  };
-
-  const handleSave = async () => {
-    if (!title.trim() || !username.trim() || !password.trim()) {
-      Alert.alert('Campos obrigatórios', 'Preencha título, usuário/conta e senha.');
-      return;
-    }
-
-    const reason = editingItem
-      ? `Confirmar alteração em: ${title.trim()}`
-      : `Confirmar criação de: ${title.trim()}`;
-
-    const ok = await authenticateBiometrics(reason);
-    if (!ok) return;
-
-    const encrypted = await encryptPassword(password);
-
-    if (editingItem) {
-      updateCredential(
-        editingItem.id,
-        title.trim(),
-        category,
-        username.trim(),
-        encrypted,
-        notes.trim()
-      );
-    } else {
-      insertCredential(
-        title.trim(),
-        category,
-        username.trim(),
-        encrypted,
-        notes.trim()
-      );
-    }
-
-    setModalVisible(false);
-    setRevealedPasswords({});
-    loadVault();
-  };
-
-  const handleDelete = (item: CredentialRecord) => {
-    Alert.alert(
-      'Excluir credencial',
-      `Deseja remover "${item.title}" permanentemente?`,
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Excluir',
-          style: 'destructive',
-          onPress: async () => {
-            const ok = await authenticateBiometrics(`Excluir credencial: ${item.title}`);
-            if (!ok) return;
-
-            deleteCredential(item.id);
-            loadVault();
-          },
-        },
-      ]
+  const loadAllRecords = async (keyHex: string) => {
+    const db = await getDb();
+    const rows = await db.getAllAsync<{ id: string; encrypted_data: string }>(
+      'SELECT id, encrypted_data FROM vault_items ORDER BY updated_at DESC'
     );
+    const decrypted: DecryptedRow[] = rows.map((r) => ({
+      id: r.id,
+      payload: JSON.parse(decryptString(r.encrypted_data, keyHex)) as VaultPayload,
+    }));
+    setRecords(decrypted);
   };
 
-  const generateStrongPassword = () => {
-    const charset = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*';
-    const bytes = Crypto.getRandomBytes(16);
-    let generated = '';
-    for (let i = 0; i < bytes.length; i++) {
-      generated += charset[bytes[i] % charset.length];
+  // 4. Salvar SEM exigir biometria novamente (usa sessão ativa em RAM)
+  const handleSave = async () => {
+    if (!masterKeyRef.current) {
+      lockVault();
+      return;
     }
-    setPassword(generated);
+    if (!title.trim()) {
+      Alert.alert('Atenção', 'Informe um título para identificar o registro.');
+      return;
+    }
+
+    const now = Date.now();
+    const payload: VaultPayload = {
+      category,
+      title: title.trim(),
+      fields,
+      updatedAt: now,
+    };
+
+    const encrypted = encryptString(JSON.stringify(payload), masterKeyRef.current);
+    const db = await getDb();
+    const id = editingId ?? bytesToHex(Crypto.getRandomBytes(8));
+
+    await db.runAsync(
+      'INSERT OR REPLACE INTO vault_items (id, encrypted_data, updated_at) VALUES (?, ?, ?)',
+      [id, encrypted, now]
+    );
+
+    await loadAllRecords(masterKeyRef.current);
+    setEditorVisible(false);
+    setEditingId(null);
+    setTitle('');
+    setFields({});
   };
 
-  const filteredList = credentials.filter((item) => {
-    const matchesCategory = filterCategory === 'Todos' || item.category === filterCategory;
-    const term = search.toLowerCase();
-    const matchesSearch =
-      item.title.toLowerCase().includes(term) ||
-      item.username.toLowerCase().includes(term);
-    return matchesCategory && matchesSearch;
-  });
+  // 5. Visualizar dados sensíveis EXIGE biometria pontual
+  const handleRevealItem = async (id: string) => {
+    if (revealedIds[id]) {
+      setRevealedIds((prev) => ({ ...prev, [id]: false }));
+      return;
+    }
+    const auth = await LocalAuthentication.authenticateAsync({
+      promptMessage: 'Confirme sua digital para visualizar os dados',
+      cancelLabel: 'Cancelar',
+    });
+    if (auth.success) {
+      setRevealedIds((prev) => ({ ...prev, [id]: true }));
+    }
+  };
 
-  if (!isUnlocked) {
+  // Copiar com auto-limpeza da área de transferência após 25s
+  const handleCopySecret = async (value: string, label: string) => {
+    await Clipboard.setStringAsync(value);
+    if (clipboardTimerRef.current) {
+      clearTimeout(clipboardTimerRef.current);
+    }
+    Alert.alert('Copiado', `${label} copiado. Será apagado da área de transferência em 25s.`);
+    clipboardTimerRef.current = setTimeout(() => {
+      Clipboard.setStringAsync('');
+    }, 25_000);
+  };
+
+  const openNewEditor = () => {
+    setEditingId(null);
+    setCategory('email');
+    setTitle('');
+    setFields({});
+    setEditorVisible(true);
+  };
+
+  const openEditEditor = (item: DecryptedRow) => {
+    setEditingId(item.id);
+    setCategory(item.payload.category);
+    setTitle(item.payload.title);
+    setFields({ ...item.payload.fields });
+    setEditorVisible(true);
+  };
+
+  const handleDelete = (id: string) => {
+    Alert.alert('Excluir registro', 'Tem certeza que deseja apagar permanentemente?', [
+      { text: 'Cancelar', style: 'cancel' },
+      {
+        text: 'Excluir',
+        style: 'destructive',
+        onPress: async () => {
+          if (!masterKeyRef.current) return;
+          const db = await getDb();
+          await db.runAsync('DELETE FROM vault_items WHERE id = ?', [id]);
+          await loadAllRecords(masterKeyRef.current);
+        },
+      },
+    ]);
+  };
+
+  const handleBackupAction = async () => {
+    if (backupPassword.length < 8) {
+      Alert.alert('Senha curta', 'Use pelo menos 8 caracteres para proteger o backup.');
+      return;
+    }
+    try {
+      if (backupModal === 'export') {
+        await exportEncryptedBackup(
+          records.map((r) => r.payload),
+          backupPassword
+        );
+      } else if (backupModal === 'import' && masterKeyRef.current) {
+        const imported = await importEncryptedBackup(backupPassword);
+        if (imported) {
+          const db = await getDb();
+          for (const item of imported) {
+            const id = bytesToHex(Crypto.getRandomBytes(8));
+            const enc = encryptString(JSON.stringify(item), masterKeyRef.current);
+            await db.runAsync(
+              'INSERT INTO vault_items (id, encrypted_data, updated_at) VALUES (?, ?, ?)',
+              [id, enc, item.updatedAt || Date.now()]
+            );
+          }
+          await loadAllRecords(masterKeyRef.current);
+          Alert.alert('Sucesso', `${imported.length} registros importados com sucesso.`);
+        }
+      }
+      setBackupModal(null);
+      setBackupPassword('');
+    } catch {
+      Alert.alert('Erro', 'Senha incorreta ou arquivo .cofre corrompido.');
+    }
+  };
+
+  const filteredRecords = useMemo(() => {
+    return records.filter((r) => {
+      const matchesCat = selectedFilter === 'todos' || r.payload.category === selectedFilter;
+      const matchesSearch = r.payload.title.toLowerCase().includes(search.toLowerCase());
+      return matchesCat && matchesSearch;
+    });
+  }, [records, selectedFilter, search]);
+
+  if (isLocked) {
     return (
       <SafeAreaView style={styles.lockContainer}>
-        <StatusBar barStyle="light-content" backgroundColor="#0F172A" />
-        <View style={styles.lockBox}>
-          <Ionicons name="shield-checkmark" size={72} color="#38BDF8" />
-          <Text style={styles.lockTitle}>Cofre Offline</Text>
-          <Text style={styles.lockSubtitle}>
-            Dados criptografados localmente. Autentique-se com a biometria para entrar.
-          </Text>
-          <TouchableOpacity style={styles.unlockButton} onPress={handleUnlock}>
-            <Ionicons name="finger-print" size={24} color="#0F172A" />
-            <Text style={styles.unlockButtonText}>Entrar com Biometria</Text>
-          </TouchableOpacity>
-        </View>
+        <StatusBar style="light" />
+        <Text style={styles.lockTitle}>Cofre Offline</Text>
+        <Text style={styles.lockSub}>100% Local • Zero Internet • AES-256</Text>
+        <TouchableOpacity style={styles.primaryBtn} onPress={handleUnlock}>
+          <Text style={styles.primaryBtnText}>Desbloquear com Digital</Text>
+        </TouchableOpacity>
+        <Text style={styles.watermarkText}>
+          {AUTHOR_METADATA.copyright} • {getBuildWatermark()}
+        </Text>
       </SafeAreaView>
     );
   }
 
   return (
     <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#0F172A" />
-
+      <StatusBar style="light" />
       <View style={styles.header}>
-        <View>
-          <Text style={styles.headerTitle}>Cofre de Senhas</Text>
-          <Text style={styles.headerSub}>100% Offline • AES-256</Text>
+        <Text style={styles.headerTitle}>Cofre Offline</Text>
+        <View style={styles.headerActions}>
+          <TouchableOpacity style={styles.smallBtn} onPress={() => setBackupModal('export')}>
+            <Text style={styles.smallBtnText}>Exportar</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.smallBtn} onPress={() => setBackupModal('import')}>
+            <Text style={styles.smallBtnText}>Importar</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={[styles.smallBtn, styles.lockNowBtn]} onPress={lockVault}>
+            <Text style={styles.lockNowText}>Travar</Text>
+          </TouchableOpacity>
         </View>
-        <TouchableOpacity
-          style={styles.lockNowButton}
-          onPress={() => {
-            setIsUnlocked(false);
-            setRevealedPasswords({});
-          }}
-        >
-          <Ionicons name="lock-closed" size={20} color="#F8FAFC" />
-        </TouchableOpacity>
       </View>
 
-      <View style={styles.searchBox}>
-        <Ionicons name="search" size={18} color="#94A3B8" />
-        <TextInput
-          style={styles.searchInput}
-          placeholder="Buscar banco, e-mail ou usuário..."
-          placeholderTextColor="#64748B"
-          value={search}
-          onChangeText={setSearch}
-        />
-      </View>
+      <TextInput
+        style={styles.searchInput}
+        placeholder="Buscar por título..."
+        placeholderTextColor="#64748B"
+        value={search}
+        onChangeText={setSearch}
+      />
 
-      <View style={styles.filterRow}>
-        {(['Todos', ...CATEGORIES] as const).map((cat) => (
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.filterBar}>
+        {(['todos', 'email', 'banco', 'dados_pessoais', 'cartoes', 'notas'] as const).map((cat) => (
           <TouchableOpacity
             key={cat}
-            style={[
-              styles.filterChip,
-              filterCategory === cat && styles.filterChipActive,
-            ]}
-            onPress={() => setFilterCategory(cat)}
+            style={[styles.chip, selectedFilter === cat && styles.chipActive]}
+            onPress={() => setSelectedFilter(cat)}
           >
-            <Text
-              style={[
-                styles.filterText,
-                filterCategory === cat && styles.filterTextActive,
-              ]}
-            >
-              {cat}
+            <Text style={styles.chipText}>
+              {cat === 'todos' ? 'Todos' : CATEGORY_CONFIG[cat].label}
             </Text>
           </TouchableOpacity>
         ))}
-      </View>
+      </ScrollView>
 
       <FlatList
-        data={filteredList}
-        keyExtractor={(item) => item.id.toString()}
-        contentContainerStyle={{ paddingBottom: 90 }}
+        data={filteredRecords}
+        keyExtractor={(item) => item.id}
+        contentContainerStyle={{ paddingBottom: 100 }}
         ListEmptyComponent={
-          <Text style={styles.emptyText}>Nenhuma credencial cadastrada.</Text>
+          <Text style={styles.emptyText}>Nenhum registro encontrado nesta categoria.</Text>
         }
         renderItem={({ item }) => {
-          const revealed = revealedPasswords[item.id];
+          const isRevealed = !!revealedIds[item.id];
+          const isOutdated = Date.now() - item.payload.updatedAt > DAYS_180_MS;
+          const catConfig = CATEGORY_CONFIG[item.payload.category] || CATEGORY_CONFIG.notas;
+
           return (
             <View style={styles.card}>
               <View style={styles.cardHeader}>
-                <View style={styles.badge}>
-                  <Text style={styles.badgeText}>{item.category}</Text>
+                <View style={{ flex: 1, marginRight: 8 }}>
+                  <Text style={styles.cardBadge}>{catConfig.label}</Text>
+                  <Text style={styles.cardTitle}>{item.payload.title}</Text>
                 </View>
-                <View style={styles.cardActions}>
-                  <TouchableOpacity onPress={() => openEditModal(item)} style={styles.iconBtn}>
-                    <Ionicons name="create-outline" size={20} color="#38BDF8" />
-                  </TouchableOpacity>
-                  <TouchableOpacity onPress={() => handleDelete(item)} style={styles.iconBtn}>
-                    <Ionicons name="trash-outline" size={20} color="#F87171" />
-                  </TouchableOpacity>
-                </View>
+                <TouchableOpacity
+                  style={styles.revealBtn}
+                  onPress={() => handleRevealItem(item.id)}
+                >
+                  <Text style={styles.revealBtnText}>{isRevealed ? 'Ocultar' : 'Ver Dados'}</Text>
+                </TouchableOpacity>
               </View>
 
-              <Text style={styles.cardTitle}>{item.title}</Text>
-              <Text style={styles.cardUser}>{item.username}</Text>
-
-              <View style={styles.passwordRow}>
-                <Text style={styles.passwordValue}>
-                  {revealed ? revealed : '••••••••••••'}
+              {isOutdated && (
+                <Text style={styles.warningText}>
+                  Sem atualização há mais de 180 dias — considere renovar.
                 </Text>
-                <View style={styles.cardActions}>
-                  <TouchableOpacity
-                    onPress={() => handleToggleReveal(item)}
-                    style={styles.iconBtn}
-                  >
-                    <Ionicons
-                      name={revealed ? 'eye-off-outline' : 'eye-outline'}
-                      size={20}
-                      color="#E2E8F0"
-                    />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    onPress={() => handleCopyPassword(item)}
-                    style={styles.iconBtn}
-                  >
-                    <Ionicons name="copy-outline" size={20} color="#34D399" />
-                  </TouchableOpacity>
-                </View>
-              </View>
+              )}
 
-              {item.notes ? <Text style={styles.cardNotes}>{item.notes}</Text> : null}
+              {catConfig.fields.map((f) => {
+                const val = item.payload.fields[f.key];
+                if (!val) return null;
+                const displayVal = f.sensitive && !isRevealed ? '••••••••••••' : val;
+
+                return (
+                  <View key={f.key} style={styles.fieldRow}>
+                    <Text style={styles.fieldLabel}>{f.label}:</Text>
+                    <Text style={styles.fieldValue}>{displayVal}</Text>
+                    {isRevealed && (
+                      <TouchableOpacity onPress={() => handleCopySecret(val, f.label)}>
+                        <Text style={styles.copyLink}>Copiar</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                );
+              })}
+
+              <View style={styles.cardFooter}>
+                <TouchableOpacity onPress={() => openEditEditor(item)}>
+                  <Text style={styles.editLink}>Editar</Text>
+                </TouchableOpacity>
+                <TouchableOpacity onPress={() => handleDelete(item.id)}>
+                  <Text style={styles.deleteLink}>Excluir</Text>
+                </TouchableOpacity>
+              </View>
             </View>
           );
         }}
       />
 
-      <TouchableOpacity style={styles.fab} onPress={openCreateModal}>
-        <Ionicons name="add" size={28} color="#0F172A" />
+      <TouchableOpacity style={styles.fab} onPress={openNewEditor}>
+        <Text style={styles.fabText}>+ Novo Registro</Text>
       </TouchableOpacity>
 
-      <Modal visible={modalVisible} animationType="slide" transparent>
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
+      {/* Modal Adicionar / Editar */}
+      <Modal visible={editorVisible} animationType="slide">
+        <SafeAreaView style={styles.modalContainer}>
+          <ScrollView>
             <Text style={styles.modalTitle}>
-              {editingItem ? 'Alterar Credencial' : 'Nova Credencial'}
+              {editingId ? 'Editar Registro' : 'Novo Registro'}
             </Text>
 
-            <Text style={styles.label}>Categoria</Text>
-            <View style={styles.filterRow}>
-              {CATEGORIES.map((cat) => (
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.filterBar}>
+              {(Object.keys(CATEGORY_CONFIG) as CategoryType[]).map((cat) => (
                 <TouchableOpacity
                   key={cat}
-                  style={[
-                    styles.filterChip,
-                    category === cat && styles.filterChipActive,
-                  ]}
-                  onPress={() => setCategory(cat)}
+                  style={[styles.chip, category === cat && styles.chipActive]}
+                  onPress={() => {
+                    setCategory(cat);
+                    if (!editingId) setFields({});
+                  }}
                 >
-                  <Text
-                    style={[
-                      styles.filterText,
-                      category === cat && styles.filterTextActive,
-                    ]}
-                  >
-                    {cat}
-                  </Text>
+                  <Text style={styles.chipText}>{CATEGORY_CONFIG[cat].label}</Text>
                 </TouchableOpacity>
               ))}
-            </View>
+            </ScrollView>
 
-            <Text style={styles.label}>Nome (Ex: Nubank, Gmail Principal)</Text>
+            <Text style={styles.inputLabel}>Título</Text>
             <TextInput
               style={styles.input}
+              placeholder="Ex: Conta Principal, CNH, Nubank..."
+              placeholderTextColor="#64748B"
               value={title}
               onChangeText={setTitle}
-              placeholder="Nome do serviço ou banco"
-              placeholderTextColor="#64748B"
             />
 
-            <Text style={styles.label}>Usuário / E-mail / CPF / Agência e Conta</Text>
-            <TextInput
-              style={styles.input}
-              value={username}
-              onChangeText={setUsername}
-              autoCapitalize="none"
-              placeholder="Identificador de login"
-              placeholderTextColor="#64748B"
-            />
-
-            <View style={styles.passwordLabelRow}>
-              <Text style={styles.label}>Senha</Text>
-              <TouchableOpacity onPress={generateStrongPassword}>
-                <Text style={styles.generateLink}>Gerar senha forte</Text>
-              </TouchableOpacity>
-            </View>
-            <TextInput
-              style={styles.input}
-              value={password}
-              onChangeText={setPassword}
-              autoCapitalize="none"
-              placeholder="Digite ou gere a senha"
-              placeholderTextColor="#64748B"
-            />
-
-            <Text style={styles.label}>Observações (Opcional)</Text>
-            <TextInput
-              style={styles.input}
-              value={notes}
-              onChangeText={setNotes}
-              placeholder="Ex: Senha do cartão, palavra-chave..."
-              placeholderTextColor="#64748B"
-            />
+            {CATEGORY_CONFIG[category].fields.map((f) => (
+              <View key={f.key}>
+                <View style={styles.labelRow}>
+                  <Text style={styles.inputLabel}>{f.label}</Text>
+                  {f.sensitive && (
+                    <TouchableOpacity
+                      onPress={() =>
+                        setFields((prev) => ({ ...prev, [f.key]: generateStrongPassword(20) }))
+                      }
+                    >
+                      <Text style={styles.genLink}>Gerar Senha Forte</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+                <TextInput
+                  style={[styles.input, f.multiline && { height: 80, textAlignVertical: 'top' }]}
+                  placeholder={f.placeholder}
+                  placeholderTextColor="#64748B"
+                  multiline={f.multiline}
+                  value={fields[f.key] || ''}
+                  onChangeText={(txt) => setFields((prev) => ({ ...prev, [f.key]: txt }))}
+                />
+              </View>
+            ))}
 
             <View style={styles.modalButtons}>
               <TouchableOpacity
-                style={styles.cancelBtn}
-                onPress={() => setModalVisible(false)}
+                style={[styles.primaryBtn, { flex: 1, marginRight: 8 }]}
+                onPress={handleSave}
               >
-                <Text style={styles.cancelBtnText}>Cancelar</Text>
+                <Text style={styles.primaryBtnText}>Salvar</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={styles.saveBtn} onPress={handleSave}>
-                <Ionicons name="finger-print" size={18} color="#0F172A" />
-                <Text style={styles.saveBtnText}>Confirmar e Salvar</Text>
+              <TouchableOpacity
+                style={[styles.cancelBtn, { flex: 1 }]}
+                onPress={() => setEditorVisible(false)}
+              >
+                <Text style={styles.primaryBtnText}>Cancelar</Text>
+              </TouchableOpacity>
+            </View>
+          </ScrollView>
+        </SafeAreaView>
+      </Modal>
+
+      {/* Modal Backup PBKDF2 */}
+      <Modal visible={backupModal !== null} transparent animationType="fade">
+        <View style={styles.overlay}>
+          <View style={styles.dialog}>
+            <Text style={styles.modalTitle}>
+              {backupModal === 'export' ? 'Exportar Backup (.cofre)' : 'Importar Backup (.cofre)'}
+            </Text>
+            <Text style={styles.dialogSub}>
+              Digite uma senha forte para derivar a chave PBKDF2 deste arquivo:
+            </Text>
+            <TextInput
+              style={styles.input}
+              secureTextEntry
+              placeholder="Senha do backup (mín. 8 caracteres)"
+              placeholderTextColor="#64748B"
+              value={backupPassword}
+              onChangeText={setBackupPassword}
+            />
+            <View style={styles.modalButtons}>
+              <TouchableOpacity
+                style={[styles.primaryBtn, { flex: 1, marginRight: 8 }]}
+                onPress={handleBackupAction}
+              >
+                <Text style={styles.primaryBtnText}>Confirmar</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.cancelBtn, { flex: 1 }]}
+                onPress={() => {
+                  setBackupModal(null);
+                  setBackupPassword('');
+                }}
+              >
+                <Text style={styles.primaryBtnText}>Cancelar</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -442,250 +510,51 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
-  lockContainer: {
-    flex: 1,
-    backgroundColor: '#0F172A',
-    justifyContent: 'center',
-    padding: 24,
-  },
-  lockBox: {
-    alignItems: 'center',
-    backgroundColor: '#1E293B',
-    padding: 32,
-    borderRadius: 20,
-  },
-  lockTitle: {
-    fontSize: 24,
-    fontWeight: '700',
-    color: '#F8FAFC',
-    marginTop: 16,
-  },
-  lockSubtitle: {
-    fontSize: 14,
-    color: '#94A3B8',
-    textAlign: 'center',
-    marginTop: 8,
-    marginBottom: 24,
-  },
-  unlockButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#38BDF8',
-    paddingVertical: 14,
-    paddingHorizontal: 24,
-    borderRadius: 12,
-    gap: 8,
-  },
-  unlockButtonText: {
-    color: '#0F172A',
-    fontWeight: '700',
-    fontSize: 16,
-  },
-  container: {
-    flex: 1,
-    backgroundColor: '#0F172A',
-    paddingHorizontal: 16,
-    paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight ?? 24) : 0,
-  },
-  header: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 16,
-  },
-  headerTitle: {
-    fontSize: 22,
-    fontWeight: '700',
-    color: '#F8FAFC',
-  },
-  headerSub: {
-    fontSize: 12,
-    color: '#38BDF8',
-  },
-  lockNowButton: {
-    backgroundColor: '#1E293B',
-    padding: 10,
-    borderRadius: 10,
-  },
-  searchBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#1E293B',
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    height: 44,
-    marginBottom: 12,
-  },
-  searchInput: {
-    flex: 1,
-    color: '#F8FAFC',
-    marginLeft: 8,
-  },
-  filterRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 14,
-  },
-  filterChip: {
-    paddingVertical: 6,
-    paddingHorizontal: 14,
-    borderRadius: 20,
-    backgroundColor: '#1E293B',
-  },
-  filterChipActive: {
-    backgroundColor: '#38BDF8',
-  },
-  filterText: {
-    color: '#94A3B8',
-    fontSize: 13,
-    fontWeight: '600',
-  },
-  filterTextActive: {
-    color: '#0F172A',
-  },
-  card: {
-    backgroundColor: '#1E293B',
-    borderRadius: 14,
-    padding: 16,
-    marginBottom: 12,
-  },
-  cardHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 6,
-  },
-  badge: {
-    backgroundColor: '#0F172A',
-    paddingHorizontal: 10,
-    paddingVertical: 3,
-    borderRadius: 6,
-  },
-  badgeText: {
-    color: '#38BDF8',
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  cardActions: {
-    flexDirection: 'row',
-    gap: 12,
-  },
-  iconBtn: {
-    padding: 4,
-  },
-  cardTitle: {
-    fontSize: 17,
-    fontWeight: '700',
-    color: '#F8FAFC',
-  },
-  cardUser: {
-    fontSize: 14,
-    color: '#CBD5E1',
-    marginTop: 2,
-  },
-  passwordRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    backgroundColor: '#0F172A',
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 8,
-    marginTop: 10,
-  },
-  passwordValue: {
-    color: '#F8FAFC',
-    fontSize: 15,
-    fontFamily: 'monospace',
-  },
-  cardNotes: {
-    color: '#94A3B8',
-    fontSize: 12,
-    marginTop: 8,
-  },
-  emptyText: {
-    color: '#64748B',
-    textAlign: 'center',
-    marginTop: 40,
-  },
-  fab: {
-    position: 'absolute',
-    right: 20,
-    bottom: 24,
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    backgroundColor: '#38BDF8',
-    justifyContent: 'center',
-    alignItems: 'center',
-    elevation: 6,
-  },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.75)',
-    justifyContent: 'center',
-    padding: 20,
-  },
-  modalContent: {
-    backgroundColor: '#1E293B',
-    borderRadius: 16,
-    padding: 20,
-  },
-  modalTitle: {
-    fontSize: 19,
-    fontWeight: '700',
-    color: '#F8FAFC',
-    marginBottom: 14,
-  },
-  label: {
-    color: '#CBD5E1',
-    fontSize: 13,
-    marginBottom: 6,
-  },
-  passwordLabelRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-  },
-  generateLink: {
-    color: '#38BDF8',
-    fontSize: 12,
-    fontWeight: '600',
-    marginBottom: 6,
-  },
-  input: {
-    backgroundColor: '#0F172A',
-    color: '#F8FAFC',
-    borderRadius: 10,
-    paddingHorizontal: 12,
-    height: 44,
-    marginBottom: 12,
-  },
-  modalButtons: {
-    flexDirection: 'row',
-    justifyContent: 'flex-end',
-    gap: 10,
-    marginTop: 8,
-  },
-  cancelBtn: {
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-  },
-  cancelBtnText: {
-    color: '#94A3B8',
-    fontWeight: '600',
-  },
-  saveBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#38BDF8',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    borderRadius: 10,
-    gap: 6,
-  },
-  saveBtnText: {
-    color: '#0F172A',
-    fontWeight: '700',
-  },
+  lockContainer: { flex: 1, backgroundColor: '#0F172A', justifyContent: 'center', alignItems: 'center', padding: 24 },
+  lockTitle: { color: '#F8FAFC', fontSize: 28, fontWeight: '700', marginBottom: 8 },
+  lockSub: { color: '#94A3B8', fontSize: 14, marginBottom: 32 },
+  watermarkText: { color: '#475569', fontSize: 11, marginTop: 36 },
+  container: { flex: 1, backgroundColor: '#0F172A', paddingHorizontal: 16, paddingTop: 12 },
+  header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
+  headerTitle: { color: '#F8FAFC', fontSize: 22, fontWeight: '700' },
+  headerActions: { flexDirection: 'row', gap: 6 },
+  smallBtn: { backgroundColor: '#1E293B', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8 },
+  smallBtnText: { color: '#38BDF8', fontSize: 12, fontWeight: '600' },
+  lockNowBtn: { backgroundColor: '#3F1D24' },
+  lockNowText: { color: '#FCA5A5', fontSize: 12, fontWeight: '600' },
+  searchInput: { backgroundColor: '#1E293B', color: '#F8FAFC', borderRadius: 10, padding: 12, marginBottom: 10 },
+  filterBar: { maxHeight: 42, marginBottom: 12 },
+  chip: { backgroundColor: '#1E293B', paddingHorizontal: 14, paddingVertical: 8, borderRadius: 20, marginRight: 8 },
+  chipActive: { backgroundColor: '#2563EB' },
+  chipText: { color: '#F8FAFC', fontSize: 13, fontWeight: '600' },
+  emptyText: { color: '#64748B', textAlign: 'center', marginTop: 40, fontSize: 14 },
+  card: { backgroundColor: '#1E293B', borderRadius: 12, padding: 14, marginBottom: 12 },
+  cardHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 },
+  cardBadge: { color: '#38BDF8', fontSize: 11, fontWeight: '700', textTransform: 'uppercase' },
+  cardTitle: { color: '#F8FAFC', fontSize: 17, fontWeight: '700' },
+  revealBtn: { backgroundColor: '#334155', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8 },
+  revealBtnText: { color: '#F8FAFC', fontSize: 12, fontWeight: '600' },
+  warningText: { color: '#FBBF24', fontSize: 12, marginBottom: 8 },
+  fieldRow: { flexDirection: 'row', alignItems: 'center', marginVertical: 3, gap: 6 },
+  fieldLabel: { color: '#94A3B8', fontSize: 13 },
+  fieldValue: { color: '#F8FAFC', fontSize: 13, flex: 1 },
+  copyLink: { color: '#38BDF8', fontSize: 12, fontWeight: '600' },
+  cardFooter: { flexDirection: 'row', justifyContent: 'flex-end', gap: 16, marginTop: 10, borderTopWidth: 1, borderTopColor: '#334155', paddingTop: 8 },
+  editLink: { color: '#93C5FD', fontSize: 13 },
+  deleteLink: { color: '#F87171', fontSize: 13 },
+  fab: { position: 'absolute', bottom: 24, right: 20, backgroundColor: '#2563EB', paddingHorizontal: 20, paddingVertical: 14, borderRadius: 30 },
+  fabText: { color: '#FFF', fontWeight: '700', fontSize: 15 },
+  modalContainer: { flex: 1, backgroundColor: '#0F172A', padding: 20 },
+  modalTitle: { color: '#F8FAFC', fontSize: 20, fontWeight: '700', marginBottom: 14 },
+  labelRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  inputLabel: { color: '#CBD5E1', fontSize: 13, marginBottom: 6, marginTop: 10 },
+  genLink: { color: '#34D399', fontSize: 12, fontWeight: '600', marginTop: 10 },
+  input: { backgroundColor: '#1E293B', color: '#F8FAFC', borderRadius: 10, padding: 12 },
+  modalButtons: { flexDirection: 'row', marginTop: 24, marginBottom: 32 },
+  primaryBtn: { backgroundColor: '#2563EB', paddingVertical: 14, paddingHorizontal: 20, borderRadius: 10, alignItems: 'center' },
+  cancelBtn: { backgroundColor: '#475569', paddingVertical: 14, paddingHorizontal: 20, borderRadius: 10, alignItems: 'center' },
+  primaryBtnText: { color: '#FFF', fontWeight: '700', fontSize: 15 },
+  overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.75)', justifyContent: 'center', padding: 20 },
+  dialog: { backgroundColor: '#1E293B', borderRadius: 14, padding: 20 },
+  dialogSub: { color: '#CBD5E1', fontSize: 13, marginBottom: 12 },
 });
