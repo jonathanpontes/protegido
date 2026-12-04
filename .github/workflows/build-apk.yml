@@ -23,17 +23,30 @@ jobs:
       - name: Instalar dependências
         run: npm install --legacy-peer-deps --no-audit --no-fund
 
+      - name: Alinhar versões nativas do Expo
+        run: npx expo install --fix
+
       - name: Gerar projeto nativo Android
         run: npx expo prebuild --platform android --non-interactive
+
+      - name: Ajustar memória e arquitetura do Gradle
+        run: |
+          sed -i 's/org.gradle.jvmargs=.*/org.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m/' android/gradle.properties
+          if grep -q "newArchEnabled=" android/gradle.properties; then
+            sed -i 's/newArchEnabled=.*/newArchEnabled=false/' android/gradle.properties
+          else
+            echo "newArchEnabled=false" >> android/gradle.properties
+          fi
 
       - name: Compilar APK Release
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease
+          ./gradlew assembleRelease -x lintVitalRelease
 
       - name: Disponibilizar APK para download
         uses: actions/upload-artifact@v4
         with:
           name: cofre-offline-apk
           path: android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error

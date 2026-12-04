@@ -4,8 +4,10 @@
     "slug": "cofre-senhas",
     "version": "1.0.0",
     "orientation": "portrait",
+    "newArchEnabled": false,
     "android": {
       "package": "com.local.cofresenhas",
+      "allowBackup": false,
       "permissions": [
         "android.permission.USE_BIOMETRIC",
         "android.permission.USE_FINGERPRINT"

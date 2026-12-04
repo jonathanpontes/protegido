@@ -1,17 +1,9 @@
 # Cofre de Senhas Offline (React Native + Expo)
 
-Aplicativo Android 100% offline com banco SQLite local, criptografia AES-256 no Keystore e autenticação biométrica obrigatória para login, visualização, cópia, criação, edição e exclusão de senhas.
+Aplicativo Android 100% offline com banco SQLite local, criptografia AES-256-CBC + HMAC-SHA256 no Keystore, bloqueio de internet e autenticação biométrica obrigatória.
 
-## Como gerar o `.apk` pronto para baixar (sem Android Studio)
+## Como compilar o `.apk` pelo GitHub Actions
 
-1. Crie um repositório **privado** no GitHub (ex: `cofre-senhas`).
-2. Extraia este ZIP e envie todos os arquivos (incluindo a pasta oculta `.github/workflows/build-apk.yml`) para a branch `main` usando Git:
-   ```bash
-   git init
-   git add .
-   git commit -m "Cofre de senhas offline"
-   git branch -M main
-   git remote add origin https://github.com/SEU_USUARIO/cofre-senhas.git
-   git push -u origin main
-   ```
-3. Acesse a aba **Actions** no repositório do GitHub, aguarde ~4 minutos o workflow **Build Android APK** concluir e baixe o arquivo **`cofre-offline-apk`** na seção **Artifacts** (descompacte-o para obter o `app-release.apk`).
+1. Extraia o conteúdo deste ZIP diretamente na pasta raiz do repositório.
+2. Envie os arquivos (incluindo `.github/workflows/build-apk.yml`) para a branch `main`.
+3. Acesse a aba **Actions**, aguarde o workflow **Build Android APK** concluir com sucesso e baixe o artefato **`cofre-offline-apk`** na seção **Artifacts**.
