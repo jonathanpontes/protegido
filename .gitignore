@@ -1,0 +1,15 @@
+# Dependencies
+node_modules/
+
+# Expo
+.expo/
+
+# Android build outputs
+android/build/
+android/.gradle/
+android/app/build/
+
+# Local temp & keys
+.tmp-v4/
+*.jks
+*.b64

@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
-  AppState,
   FlatList,
   Modal,
   SafeAreaView,
@@ -17,24 +16,28 @@ import * as LocalAuthentication from 'expo-local-authentication';
 import * as SecureStore from 'expo-secure-store';
 import * as SQLite from 'expo-sqlite';
 import * as Crypto from 'expo-crypto';
-import * as ScreenCapture from 'expo-screen-capture';
 import * as Clipboard from 'expo-clipboard';
 import {
   bytesToHex,
   decryptString,
   encryptString,
-  generateStrongPassword,
 } from './src/security/cryptoEngine';
 import { AUTHOR_METADATA, getBuildWatermark } from './src/security/authorSignature';
 import { CATEGORY_CONFIG, CategoryType, VaultPayload } from './src/types/vault';
-import { exportEncryptedBackup, importEncryptedBackup } from './src/utils/backupService';
+import { generateTotp } from './src/utils/totp';
+import { generateStrongPassword, auditVault, VaultAuditResult } from './src/utils/passwordGenerator';
+import { createPortableBackup, restorePortableBackup } from './src/utils/portableBackup';
+import { useVaultSecurity } from './src/hooks/useVaultSecurity';
+import { translations } from './src/i18n/translations';
 
 const KEYSTORE_ALIAS = 'cofre_offline_master_key_v1';
 const DAYS_180_MS = 180 * 24 * 60 * 60 * 1000;
+const t = translations.pt;
 
 interface DecryptedRow {
   id: string;
   payload: VaultPayload;
+  totpSecret?: string;
 }
 
 export default function App() {
@@ -49,9 +52,14 @@ export default function App() {
   const [category, setCategory] = useState<CategoryType>('email');
   const [title, setTitle] = useState('');
   const [fields, setFields] = useState<Record<string, string>>({});
+  const [totpSecret, setTotpSecret] = useState('');
 
   const [backupModal, setBackupModal] = useState<'export' | 'import' | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
+  const [auditModalVisible, setAuditModalVisible] = useState(false);
+  const [auditResult, setAuditResult] = useState<VaultAuditResult | null>(null);
+
+  const [totpCodes, setTotpCodes] = useState<Record<string, { code: string; remaining: number }>>({});
 
   const masterKeyRef = useRef<string | null>(null);
   const dbRef = useRef<SQLite.SQLiteDatabase | null>(null);
@@ -64,23 +72,11 @@ export default function App() {
     setEditorVisible(false);
     setBackupModal(null);
     setBackupPassword('');
+    setAuditModalVisible(false);
     setIsLocked(true);
   };
 
-  // 1. Bloqueia prints de tela e prévia no carrossel de apps recentes (FLAG_SECURE)
-  useEffect(() => {
-    ScreenCapture.preventScreenCaptureAsync();
-  }, []);
-
-  // 2. Bloqueio automático ao trocar de aba / minimizar o aplicativo
-  useEffect(() => {
-    const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState !== 'active') {
-        lockVault();
-      }
-    });
-    return () => sub.remove();
-  }, []);
+  useVaultSecurity(lockVault);
 
   const getDb = async () => {
     if (!dbRef.current) {
@@ -89,19 +85,25 @@ export default function App() {
         CREATE TABLE IF NOT EXISTS vault_items (
           id TEXT PRIMARY KEY NOT NULL,
           encrypted_data TEXT NOT NULL,
-          updated_at INTEGER NOT NULL
+          updated_at INTEGER NOT NULL,
+          totp_secret TEXT
         );
       `);
+      try {
+        await db.execAsync(`ALTER TABLE vault_items ADD COLUMN totp_secret TEXT;`);
+      } catch {}
+      try {
+        await db.execAsync(`ALTER TABLE vault_items ADD COLUMN updated_at INTEGER;`);
+      } catch {}
       dbRef.current = db;
     }
     return dbRef.current;
   };
 
-  // 3. Biometria obrigatória no login / desbloqueio
   const handleUnlock = async () => {
     const auth = await LocalAuthentication.authenticateAsync({
-      promptMessage: 'Desbloquear Cofre Offline',
-      cancelLabel: 'Cancelar',
+      promptMessage: t.unlockBiometric,
+      cancelLabel: t.cancel,
       disableDeviceFallback: false,
     });
 
@@ -122,17 +124,34 @@ export default function App() {
 
   const loadAllRecords = async (keyHex: string) => {
     const db = await getDb();
-    const rows = await db.getAllAsync<{ id: string; encrypted_data: string }>(
-      'SELECT id, encrypted_data FROM vault_items ORDER BY updated_at DESC'
+    const rows = await db.getAllAsync<{ id: string; encrypted_data: string; totp_secret?: string }>(
+      'SELECT id, encrypted_data, totp_secret FROM vault_items ORDER BY updated_at DESC'
     );
     const decrypted: DecryptedRow[] = rows.map((r) => ({
       id: r.id,
       payload: JSON.parse(decryptString(r.encrypted_data, keyHex)) as VaultPayload,
+      totpSecret: r.totp_secret ? decryptString(r.totp_secret, keyHex) : undefined,
     }));
     setRecords(decrypted);
   };
 
-  // 4. Salvar SEM exigir biometria novamente (usa sessão ativa em RAM)
+  // Live TOTP updater interval
+  useEffect(() => {
+    if (isLocked) return;
+    const interval = setInterval(async () => {
+      const nowSec = Date.now() / 1000;
+      const newCodes: Record<string, { code: string; remaining: number }> = {};
+      for (const rec of records) {
+        if (rec.totpSecret) {
+          const res = await generateTotp(rec.totpSecret, nowSec);
+          newCodes[rec.id] = { code: res.code, remaining: res.remainingSeconds };
+        }
+      }
+      setTotpCodes(newCodes);
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [records, isLocked]);
+
   const handleSave = async () => {
     if (!masterKeyRef.current) {
       lockVault();
@@ -152,12 +171,13 @@ export default function App() {
     };
 
     const encrypted = encryptString(JSON.stringify(payload), masterKeyRef.current);
+    const encryptedTotp = totpSecret.trim() ? encryptString(totpSecret.trim(), masterKeyRef.current) : null;
     const db = await getDb();
     const id = editingId ?? bytesToHex(Crypto.getRandomBytes(8));
 
     await db.runAsync(
-      'INSERT OR REPLACE INTO vault_items (id, encrypted_data, updated_at) VALUES (?, ?, ?)',
-      [id, encrypted, now]
+      'INSERT OR REPLACE INTO vault_items (id, encrypted_data, updated_at, totp_secret) VALUES (?, ?, ?, ?)',
+      [id, encrypted, now, encryptedTotp]
     );
 
     await loadAllRecords(masterKeyRef.current);
@@ -165,9 +185,9 @@ export default function App() {
     setEditingId(null);
     setTitle('');
     setFields({});
+    setTotpSecret('');
   };
 
-  // 5. Visualizar dados sensíveis EXIGE biometria pontual
   const handleRevealItem = async (id: string) => {
     if (revealedIds[id]) {
       setRevealedIds((prev) => ({ ...prev, [id]: false }));
@@ -175,20 +195,19 @@ export default function App() {
     }
     const auth = await LocalAuthentication.authenticateAsync({
       promptMessage: 'Confirme sua digital para visualizar os dados',
-      cancelLabel: 'Cancelar',
+      cancelLabel: t.cancel,
     });
     if (auth.success) {
       setRevealedIds((prev) => ({ ...prev, [id]: true }));
     }
   };
 
-  // Copiar com auto-limpeza da área de transferência após 25s
   const handleCopySecret = async (value: string, label: string) => {
     await Clipboard.setStringAsync(value);
     if (clipboardTimerRef.current) {
       clearTimeout(clipboardTimerRef.current);
     }
-    Alert.alert('Copiado', `${label} copiado. Será apagado da área de transferência em 25s.`);
+    Alert.alert(t.copied, `${label} copiado. Será apagado da área de transferência em 25s.`);
     clipboardTimerRef.current = setTimeout(() => {
       Clipboard.setStringAsync('');
     }, 25_000);
@@ -199,6 +218,7 @@ export default function App() {
     setCategory('email');
     setTitle('');
     setFields({});
+    setTotpSecret('');
     setEditorVisible(true);
   };
 
@@ -207,14 +227,15 @@ export default function App() {
     setCategory(item.payload.category);
     setTitle(item.payload.title);
     setFields({ ...item.payload.fields });
+    setTotpSecret(item.totpSecret || '');
     setEditorVisible(true);
   };
 
   const handleDelete = (id: string) => {
     Alert.alert('Excluir registro', 'Tem certeza que deseja apagar permanentemente?', [
-      { text: 'Cancelar', style: 'cancel' },
+      { text: t.cancel, style: 'cancel' },
       {
-        text: 'Excluir',
+        text: t.delete,
         style: 'destructive',
         onPress: async () => {
           if (!masterKeyRef.current) return;
@@ -233,12 +254,12 @@ export default function App() {
     }
     try {
       if (backupModal === 'export') {
-        await exportEncryptedBackup(
+        await createPortableBackup(
           records.map((r) => r.payload),
           backupPassword
         );
       } else if (backupModal === 'import' && masterKeyRef.current) {
-        const imported = await importEncryptedBackup(backupPassword);
+        const imported = await restorePortableBackup(backupPassword);
         if (imported) {
           const db = await getDb();
           for (const item of imported) {
@@ -260,6 +281,19 @@ export default function App() {
     }
   };
 
+  const handleRunAudit = () => {
+    const res = auditVault(
+      records.map((r) => ({
+        id: r.id,
+        title: r.payload.title,
+        fields: r.payload.fields,
+        updatedAt: r.payload.updatedAt,
+      }))
+    );
+    setAuditResult(res);
+    setAuditModalVisible(true);
+  };
+
   const filteredRecords = useMemo(() => {
     return records.filter((r) => {
       const matchesCat = selectedFilter === 'todos' || r.payload.category === selectedFilter;
@@ -272,10 +306,10 @@ export default function App() {
     return (
       <SafeAreaView style={styles.lockContainer}>
         <StatusBar style="light" />
-        <Text style={styles.lockTitle}>Cofre Offline</Text>
-        <Text style={styles.lockSub}>100% Local • Zero Internet • AES-256</Text>
+        <Text style={styles.lockTitle}>{t.title}</Text>
+        <Text style={styles.lockSub}>{t.subtitle}</Text>
         <TouchableOpacity style={styles.primaryBtn} onPress={handleUnlock}>
-          <Text style={styles.primaryBtnText}>Desbloquear com Digital</Text>
+          <Text style={styles.primaryBtnText}>{t.unlockBiometric}</Text>
         </TouchableOpacity>
         <Text style={styles.watermarkText}>
           {AUTHOR_METADATA.copyright} • {getBuildWatermark()}
@@ -288,23 +322,26 @@ export default function App() {
     <SafeAreaView style={styles.container}>
       <StatusBar style="light" />
       <View style={styles.header}>
-        <Text style={styles.headerTitle}>Cofre Offline</Text>
+        <Text style={styles.headerTitle}>{t.title}</Text>
         <View style={styles.headerActions}>
+          <TouchableOpacity style={styles.smallBtn} onPress={handleRunAudit}>
+            <Text style={styles.smallBtnText}>Auditoria</Text>
+          </TouchableOpacity>
           <TouchableOpacity style={styles.smallBtn} onPress={() => setBackupModal('export')}>
-            <Text style={styles.smallBtnText}>Exportar</Text>
+            <Text style={styles.smallBtnText}>{t.export}</Text>
           </TouchableOpacity>
           <TouchableOpacity style={styles.smallBtn} onPress={() => setBackupModal('import')}>
-            <Text style={styles.smallBtnText}>Importar</Text>
+            <Text style={styles.smallBtnText}>{t.import}</Text>
           </TouchableOpacity>
           <TouchableOpacity style={[styles.smallBtn, styles.lockNowBtn]} onPress={lockVault}>
-            <Text style={styles.lockNowText}>Travar</Text>
+            <Text style={styles.lockNowText}>{t.lock}</Text>
           </TouchableOpacity>
         </View>
       </View>
 
       <TextInput
         style={styles.searchInput}
-        placeholder="Buscar por título..."
+        placeholder={t.searchPlaceholder}
         placeholderTextColor="#64748B"
         value={search}
         onChangeText={setSearch}
@@ -318,7 +355,7 @@ export default function App() {
             onPress={() => setSelectedFilter(cat)}
           >
             <Text style={styles.chipText}>
-              {cat === 'todos' ? 'Todos' : CATEGORY_CONFIG[cat].label}
+              {cat === 'todos' ? t.all : CATEGORY_CONFIG[cat].label}
             </Text>
           </TouchableOpacity>
         ))}
@@ -335,6 +372,7 @@ export default function App() {
           const isRevealed = !!revealedIds[item.id];
           const isOutdated = Date.now() - item.payload.updatedAt > DAYS_180_MS;
           const catConfig = CATEGORY_CONFIG[item.payload.category] || CATEGORY_CONFIG.notas;
+          const totpInfo = totpCodes[item.id];
 
           return (
             <View style={styles.card}>
@@ -347,9 +385,16 @@ export default function App() {
                   style={styles.revealBtn}
                   onPress={() => handleRevealItem(item.id)}
                 >
-                  <Text style={styles.revealBtnText}>{isRevealed ? 'Ocultar' : 'Ver Dados'}</Text>
+                  <Text style={styles.revealBtnText}>{isRevealed ? t.hide : t.reveal}</Text>
                 </TouchableOpacity>
               </View>
+
+              {totpInfo && isRevealed && (
+                <View style={styles.totpContainer}>
+                  <Text style={styles.totpLabel}>2FA TOTP: {totpInfo.code}</Text>
+                  <Text style={styles.totpTimer}>{totpInfo.remaining}s</Text>
+                </View>
+              )}
 
               {isOutdated && (
                 <Text style={styles.warningText}>
@@ -368,7 +413,7 @@ export default function App() {
                     <Text style={styles.fieldValue}>{displayVal}</Text>
                     {isRevealed && (
                       <TouchableOpacity onPress={() => handleCopySecret(val, f.label)}>
-                        <Text style={styles.copyLink}>Copiar</Text>
+                        <Text style={styles.copyLink}>{t.copy}</Text>
                       </TouchableOpacity>
                     )}
                   </View>
@@ -380,7 +425,7 @@ export default function App() {
                   <Text style={styles.editLink}>Editar</Text>
                 </TouchableOpacity>
                 <TouchableOpacity onPress={() => handleDelete(item.id)}>
-                  <Text style={styles.deleteLink}>Excluir</Text>
+                  <Text style={styles.deleteLink}>{t.delete}</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -389,7 +434,7 @@ export default function App() {
       />
 
       <TouchableOpacity style={styles.fab} onPress={openNewEditor}>
-        <Text style={styles.fabText}>+ Novo Registro</Text>
+        <Text style={styles.fabText}>{t.newRecord}</Text>
       </TouchableOpacity>
 
       {/* Modal Adicionar / Editar */}
@@ -397,7 +442,7 @@ export default function App() {
         <SafeAreaView style={styles.modalContainer}>
           <ScrollView>
             <Text style={styles.modalTitle}>
-              {editingId ? 'Editar Registro' : 'Novo Registro'}
+              {editingId ? t.editRecord : t.newRecord}
             </Text>
 
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.filterBar}>
@@ -424,6 +469,15 @@ export default function App() {
               onChangeText={setTitle}
             />
 
+            <Text style={styles.inputLabel}>Chave secreta 2FA TOTP (opcional Base32)</Text>
+            <TextInput
+              style={styles.input}
+              placeholder="Ex: JBSWY3DPEHPK3PXP"
+              placeholderTextColor="#64748B"
+              value={totpSecret}
+              onChangeText={setTotpSecret}
+            />
+
             {CATEGORY_CONFIG[category].fields.map((f) => (
               <View key={f.key}>
                 <View style={styles.labelRow}>
@@ -434,7 +488,7 @@ export default function App() {
                         setFields((prev) => ({ ...prev, [f.key]: generateStrongPassword(20) }))
                       }
                     >
-                      <Text style={styles.genLink}>Gerar Senha Forte</Text>
+                      <Text style={styles.genLink}>{t.generatePassword}</Text>
                     </TouchableOpacity>
                   )}
                 </View>
@@ -454,13 +508,13 @@ export default function App() {
                 style={[styles.primaryBtn, { flex: 1, marginRight: 8 }]}
                 onPress={handleSave}
               >
-                <Text style={styles.primaryBtnText}>Salvar</Text>
+                <Text style={styles.primaryBtnText}>{t.save}</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.cancelBtn, { flex: 1 }]}
                 onPress={() => setEditorVisible(false)}
               >
-                <Text style={styles.primaryBtnText}>Cancelar</Text>
+                <Text style={styles.primaryBtnText}>{t.cancel}</Text>
               </TouchableOpacity>
             </View>
           </ScrollView>
@@ -499,9 +553,32 @@ export default function App() {
                   setBackupPassword('');
                 }}
               >
-                <Text style={styles.primaryBtnText}>Cancelar</Text>
+                <Text style={styles.primaryBtnText}>{t.cancel}</Text>
               </TouchableOpacity>
             </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Modal Auditoria */}
+      <Modal visible={auditModalVisible} transparent animationType="fade">
+        <View style={styles.overlay}>
+          <View style={styles.dialog}>
+            <Text style={styles.modalTitle}>{t.audit}</Text>
+            {auditResult && (
+              <ScrollView style={{ maxHeight: 300 }}>
+                <Text style={styles.dialogSub}>Total de Registros: {auditResult.totalRecords}</Text>
+                <Text style={styles.dialogSub}>Senhas Fracas: {auditResult.weakPasswords.length > 0 ? auditResult.weakPasswords.join(', ') : 'Nenhuma'}</Text>
+                <Text style={styles.dialogSub}>Senhas Reutilizadas: {auditResult.reusedPasswords.length > 0 ? auditResult.reusedPasswords.join(', ') : 'Nenhuma'}</Text>
+                <Text style={styles.dialogSub}>Desatualizados ({'>'}180 dias): {auditResult.outdatedRecords.length > 0 ? auditResult.outdatedRecords.join(', ') : 'Nenhum'}</Text>
+              </ScrollView>
+            )}
+            <TouchableOpacity
+              style={[styles.primaryBtn, { marginTop: 16 }]}
+              onPress={() => setAuditModalVisible(false)}
+            >
+              <Text style={styles.primaryBtnText}>Fechar</Text>
+            </TouchableOpacity>
           </View>
         </View>
       </Modal>
@@ -534,6 +611,9 @@ const styles = StyleSheet.create({
   cardTitle: { color: '#F8FAFC', fontSize: 17, fontWeight: '700' },
   revealBtn: { backgroundColor: '#334155', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8 },
   revealBtnText: { color: '#F8FAFC', fontSize: 12, fontWeight: '600' },
+  totpContainer: { backgroundColor: '#0F172A', padding: 8, borderRadius: 8, marginBottom: 8, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  totpLabel: { color: '#34D399', fontSize: 14, fontWeight: '700', fontFamily: 'monospace' },
+  totpTimer: { color: '#94A3B8', fontSize: 12 },
   warningText: { color: '#FBBF24', fontSize: 12, marginBottom: 8 },
   fieldRow: { flexDirection: 'row', alignItems: 'center', marginVertical: 3, gap: 6 },
   fieldLabel: { color: '#94A3B8', fontSize: 13 },
