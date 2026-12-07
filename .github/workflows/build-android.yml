@@ -1,41 +1,118 @@
-name: Build Android APK
+name: Build Android (AAB Play Store & APK Teste)
 
 on:
   push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
+    branches:
+      - main
+      - develop
+      - 'feature/**'
+      - 'bug-fix/**'
+
+  workflow_dispatch:
+    inputs:
+      build_target:
+        description: 'Tipo de build para gerar'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - aab
+          - apk
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout do repositório
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Configurar Node.js 20
         uses: actions/setup-node@v4
         with:
-          node-version: 18
-          cache: 'npm'
+          node-version: 20
+          cache: npm
 
-      - name: Set up JDK 17
+      - name: Configurar Java 17 (Temurin)
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
-          java-version: '17'
+          distribution: temurin
+          java-version: 17
 
-      - name: Install dependencies
-        run: npm ci --legacy-peer-deps
+      - name: Instalar dependências
+        run: npm ci
 
-      - name: Build Android APK
+      - name: Gerar projeto nativo Android (Expo Prebuild)
+        run: npx expo prebuild --platform android --clean
+
+      - name: Forçar Kotlin 1.9.25 (Compatibilidade Compose 1.5.15)
+        run: node scripts/fix-kotlin.js
+
+      - name: Configurar assinatura Release (Keystore oficial)
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleRelease
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$STORE_PASS" ] && [ -n "$KEY_ALIAS" ]; then
+            echo "has_keystore=true" >> $GITHUB_OUTPUT
+            echo "$KEYSTORE_B64" | base64 -d > android/app/upload-keystore.jks
+            node -e '
+              const fs = require("fs");
+              let gradle = fs.readFileSync("android/app/build.gradle", "utf8");
+              const releaseSigning = `
+                release {
+                  storeFile file("upload-keystore.jks")
+                  storePassword System.getenv("STORE_PASS")
+                  keyAlias System.getenv("KEY_ALIAS")
+                  keyPassword System.getenv("KEY_PASS") ?: System.getenv("STORE_PASS")
+                }
+              `;
+              gradle = gradle.replace(/signingConfigs\s*\{/, "signingConfigs {" + releaseSigning);
+              gradle = gradle.replace(
+                /(buildTypes\s*\{[\s\S]*?release\s*\{[\s\S]*?)signingConfig\s+signingConfigs\.debug/,
+                "$1signingConfig signingConfigs.release"
+              );
+              fs.writeFileSync("android/app/build.gradle", gradle);
+            '
+            echo "Assinatura oficial Release configurada."
+          else
+            echo "has_keystore=false" >> $GITHUB_OUTPUT
+            echo "Secrets da Keystore não encontrados; usando assinatura debug."
+          fi
 
-      - name: Upload APK artifact
+      - name: Compilar APK de Teste (assembleRelease)
+        if: ${{ github.event.inputs.build_target == 'apk' || github.event.inputs.build_target == 'both' || github.event_name == 'push' }}
+        working-directory: android
+        env:
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: chmod +x gradlew && ./gradlew assembleRelease --no-daemon
+
+      - name: Upload do Artefato APK (Testes)
+        if: ${{ github.event.inputs.build_target == 'apk' || github.event.inputs.build_target == 'both' || github.event_name == 'push' }}
         uses: actions/upload-artifact@v4
         with:
-          name: app-release
+          name: cofre-offline-teste-apk
           path: android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 30
+
+      - name: Compilar AAB de Produção (Google Play Store)
+        if: ${{ (github.event.inputs.build_target == 'aab' || github.event.inputs.build_target == 'both' || github.event_name == 'push') && steps.signing.outputs.has_keystore == 'true' }}
+        working-directory: android
+        env:
+          STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: chmod +x gradlew && ./gradlew bundleRelease --no-daemon
+
+      - name: Upload do Artefato AAB (Google Play Store)
+        if: ${{ (github.event.inputs.build_target == 'aab' || github.event.inputs.build_target == 'both' || github.event_name == 'push') && steps.signing.outputs.has_keystore == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cofre-offline-playstore-aab
+          path: android/app/build/outputs/bundle/release/app-release.aab
+          retention-days: 30
