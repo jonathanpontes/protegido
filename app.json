@@ -16,7 +16,8 @@
       },
       "blockedPermissions": [
         "android.permission.INTERNET"
-      ]
+      ],
+      "targetSdkVersion": 36
     },
     "plugins": [
       "expo-sqlite",
@@ -27,10 +28,12 @@
         {
           "android": {
             "enableProguardInReleaseBuilds": true,
-            "enableShrinkResourcesInReleaseBuilds": true
+            "enableShrinkResourcesInReleaseBuilds": true,
+            "targetSdkVersion": 36
           }
         }
-      ]
+      ],
+      "expo-localization"
     ]
   }
 }
