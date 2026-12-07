@@ -13,3 +13,5 @@ android/app/build/
 .tmp-v4/
 *.jks
 *.b64
+.tmp-import/
+android/
