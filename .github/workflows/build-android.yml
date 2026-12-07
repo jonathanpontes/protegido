@@ -2,9 +2,9 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ main, novabranch ]
+    branches: [ main ]
   pull_request:
-    branches: [ main, novabranch ]
+    branches: [ main ]
 
 jobs:
   build:
