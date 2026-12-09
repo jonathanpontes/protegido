@@ -8,7 +8,10 @@
     "start": "expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",
-    "precheck": "npx tsc --noEmit && npx expo export --platform android --no-bytecode --output-dir .tmp-check && rm -rf .tmp-check && npx expo prebuild --platform android --clean && node scripts/fix-kotlin.js && ! grep -rn \"1.9.24\" android/ && (git check-ignore -q android && rm -rf android || true)"
+    "test": "jest",
+    "precheck": "npm test && npx tsc --noEmit && npx expo export --platform android --no-bytecode --output-dir .tmp-check && rm -rf .tmp-check && npx expo prebuild --platform android --clean && node scripts/fix-kotlin.js && ! grep -rn \"1.9.24\" android/ && (git check-ignore -q android && rm -rf android || true)",
+    "test:business": "jest src/utils/__tests__",
+    "test:security": "jest src/security/__tests__"
   },
   "dependencies": {
     "expo": "~52.0.0",
@@ -29,8 +32,11 @@
   },
   "devDependencies": {
     "@babel/core": "^7.25.2",
+    "@types/jest": "^29.5.12",
     "@types/react": "~18.3.12",
+    "jest": "^29.7.0",
     "obfuscator-io-metro-plugin": "^2.2.0",
+    "ts-jest": "^29.4.15",
     "typescript": "~5.3.3"
   },
   "private": true
