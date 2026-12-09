@@ -1,10 +1,20 @@
-import { exportEncryptedBackup, importEncryptedBackup } from './backupService';
-import { VaultPayload } from '../types/vault';
+import {
+  BackupEntry,
+  ExportBackupResult,
+  exportEncryptedBackup,
+  importEncryptedBackup,
+} from './backupService';
 
-export async function createPortableBackup(items: VaultPayload[], password: string): Promise<void> {
-  await exportEncryptedBackup(items, password);
+export async function createPortableBackup(
+  entries: BackupEntry[],
+  password: string,
+  mode: 'save' | 'share' = 'save'
+): Promise<ExportBackupResult> {
+  return await exportEncryptedBackup(entries, password, mode);
 }
 
-export async function restorePortableBackup(password: string): Promise<VaultPayload[] | null> {
+export async function restorePortableBackup(
+  password: string
+): Promise<BackupEntry[] | null> {
   return await importEncryptedBackup(password);
 }

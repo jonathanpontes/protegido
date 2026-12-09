@@ -15,7 +15,8 @@
         "backgroundColor": "#0F172A"
       },
       "blockedPermissions": [
-        "android.permission.INTERNET"
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE"
       ],
       "targetSdkVersion": 36
     },
