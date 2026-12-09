@@ -1,0 +1,51 @@
+name: CI - Validação de Código e Regras de Negócio
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - 'feature/**'
+      - 'bug-fix/**'
+  pull_request:
+    branches:
+      - main
+      - develop
+
+jobs:
+  validate-and-test:
+    name: Typecheck, Regras de Negócio e Segurança
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: 1. Validação Estática de Tipos (TypeScript)
+        run: npx tsc --noEmit
+
+      - name: 2. Testes Unitários, Regras de Negócio e Segurança (Jest)
+        run: npm test -- --ci
+
+      - name: 3. Validação do Bundle Metro (Android JS)
+        run: npx expo export --platform android --no-bytecode --output-dir .tmp-ci-bundle && rm -rf .tmp-ci-bundle
+
+      - name: 4. Auditoria do Projeto Nativo (Prebuild + Kotlin 1.9.25)
+        run: |
+          npx expo prebuild --platform android --clean
+          if [ -f "scripts/fix-kotlin.js" ]; then
+            node scripts/fix-kotlin.js
+          fi
+          if grep -rn "1.9.24" android/; then
+            echo "ERRO: Resquício de Kotlin 1.9.24 encontrado em android/"
+            exit 1
+          fi
+          rm -rf android
