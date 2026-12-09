@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   FlatList,
   Modal,
@@ -56,8 +57,10 @@ export default function App() {
 
   const [backupModal, setBackupModal] = useState<'export' | 'import' | null>(null);
   const [backupPassword, setBackupPassword] = useState('');
+  const [isBackupBusy, setIsBackupBusy] = useState(false);
   const [auditModalVisible, setAuditModalVisible] = useState(false);
   const [auditResult, setAuditResult] = useState<VaultAuditResult | null>(null);
+  const [privacyModalVisible, setPrivacyModalVisible] = useState(false);
 
   const [totpCodes, setTotpCodes] = useState<Record<string, { code: string; remaining: number }>>({});
 
@@ -72,6 +75,7 @@ export default function App() {
     setEditorVisible(false);
     setBackupModal(null);
     setBackupPassword('');
+    setIsBackupBusy(false);
     setAuditModalVisible(false);
     setIsLocked(true);
   };
@@ -247,37 +251,70 @@ export default function App() {
     ]);
   };
 
-  const handleBackupAction = async () => {
-    if (backupPassword.length < 8) {
-      Alert.alert('Senha curta', 'Use pelo menos 8 caracteres para proteger o backup.');
+  const handleBackupAction = async (exportMode: 'save' | 'share' = 'save') => {
+    if (isBackupBusy) return;
+    if (backupPassword.length < 6) {
+      Alert.alert('Senha curta', 'Use pelo menos 6 caracteres para proteger o backup.');
       return;
     }
+    if (backupModal === 'export' && records.length === 0) {
+      Alert.alert('Cofre vazio', 'Cadastre pelo menos um registro antes de exportar um backup.');
+      return;
+    }
+
+    setIsBackupBusy(true);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
     try {
       if (backupModal === 'export') {
-        await createPortableBackup(
-          records.map((r) => r.payload),
-          backupPassword
+        const result = await createPortableBackup(
+          records.map((r) => ({ payload: r.payload, totpSecret: r.totpSecret })),
+          backupPassword,
+          exportMode
+        );
+        if (result.status === 'cancelled') {
+          setIsBackupBusy(false);
+          return;
+        }
+        setBackupModal(null);
+        setBackupPassword('');
+        Alert.alert(
+          'Backup Exportado',
+          result.status === 'saved'
+            ? `Arquivo "${result.fileName}" salvo com sucesso na pasta escolhida!`
+            : `Arquivo "${result.fileName}" pronto para envio/salvamento!`
         );
       } else if (backupModal === 'import' && masterKeyRef.current) {
         const imported = await restorePortableBackup(backupPassword);
-        if (imported) {
-          const db = await getDb();
-          for (const item of imported) {
-            const id = bytesToHex(Crypto.getRandomBytes(8));
-            const enc = encryptString(JSON.stringify(item), masterKeyRef.current);
-            await db.runAsync(
-              'INSERT INTO vault_items (id, encrypted_data, updated_at) VALUES (?, ?, ?)',
-              [id, enc, item.updatedAt || Date.now()]
-            );
-          }
-          await loadAllRecords(masterKeyRef.current);
-          Alert.alert('Sucesso', `${imported.length} registros importados com sucesso.`);
+        if (!imported) {
+          setIsBackupBusy(false);
+          return;
         }
+        const db = await getDb();
+        for (const entry of imported) {
+          const id = bytesToHex(Crypto.getRandomBytes(8));
+          const enc = encryptString(JSON.stringify(entry.payload), masterKeyRef.current);
+          const encTotp = entry.totpSecret
+            ? encryptString(entry.totpSecret, masterKeyRef.current)
+            : null;
+          await db.runAsync(
+            'INSERT INTO vault_items (id, encrypted_data, updated_at, totp_secret) VALUES (?, ?, ?, ?)',
+            [id, enc, entry.payload.updatedAt || Date.now(), encTotp]
+          );
+        }
+        await loadAllRecords(masterKeyRef.current);
+        setBackupModal(null);
+        setBackupPassword('');
+        Alert.alert('Sucesso', `${imported.length} registro(s) importado(s) com sucesso!`);
       }
-      setBackupModal(null);
-      setBackupPassword('');
-    } catch {
-      Alert.alert('Erro', 'Senha incorreta ou arquivo .cofre corrompido.');
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Não foi possível processar o arquivo .cofre.';
+      Alert.alert('Falha no Backup', msg);
+    } finally {
+      setIsBackupBusy(false);
     }
   };
 
@@ -311,9 +348,47 @@ export default function App() {
         <TouchableOpacity style={styles.primaryBtn} onPress={handleUnlock}>
           <Text style={styles.primaryBtnText}>{t.unlockBiometric}</Text>
         </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.privacyLinkBtn}
+          onPress={() => setPrivacyModalVisible(true)}
+        >
+          <Text style={styles.privacyLinkText}>Política de Privacidade (100% Offline)</Text>
+        </TouchableOpacity>
         <Text style={styles.watermarkText}>
           {AUTHOR_METADATA.copyright} • {getBuildWatermark()}
         </Text>
+
+        {/* Modal Política de Privacidade Offline (Requisito Google Play) */}
+        <Modal visible={privacyModalVisible} transparent animationType="fade">
+          <View style={styles.overlay}>
+            <View style={styles.dialog}>
+              <Text style={styles.modalTitle}>Política de Privacidade</Text>
+              <ScrollView style={{ maxHeight: 340 }}>
+                <Text style={styles.dialogSub}>
+                  Desenvolvedor: Jonathan Roberto • Pacote: com.jonathanpontes.cofreoffline
+                </Text>
+                <Text style={styles.dialogSub}>
+                  1. Coleta Zero: Este aplicativo não possui permissão de acesso à internet (INTERNET bloqueada no AndroidManifest). Nenhum dado, senha, chave 2FA ou telemetria é enviado a servidores externos.
+                </Text>
+                <Text style={styles.dialogSub}>
+                  2. Armazenamento Local: Seus dados permanecem cifrados (AES-256-CBC + HMAC-SHA256) no SQLite privado do dispositivo, protegidos pelo Android Keystore e biometria.
+                </Text>
+                <Text style={styles.dialogSub}>
+                  3. Exclusão: Você pode apagar registros a qualquer momento no aplicativo ou remover todos os dados desinstalando o app.
+                </Text>
+                <Text style={styles.dialogSub}>
+                  Versão web pública: https://jonathanpontes.github.io/protegido/
+                </Text>
+              </ScrollView>
+              <TouchableOpacity
+                style={[styles.primaryBtn, { marginTop: 14 }]}
+                onPress={() => setPrivacyModalVisible(false)}
+              >
+                <Text style={styles.primaryBtnText}>Fechar</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </Modal>
       </SafeAreaView>
     );
   }
@@ -529,33 +604,72 @@ export default function App() {
               {backupModal === 'export' ? 'Exportar Backup (.cofre)' : 'Importar Backup (.cofre)'}
             </Text>
             <Text style={styles.dialogSub}>
-              Digite uma senha forte para derivar a chave PBKDF2 deste arquivo:
+              {backupModal === 'export'
+                ? 'Defina uma senha para criptografar o arquivo .cofre (mín. 6 caracteres):'
+                : 'Digite a senha usada ao criar o arquivo .cofre:'}
             </Text>
             <TextInput
               style={styles.input}
               secureTextEntry
-              placeholder="Senha do backup (mín. 8 caracteres)"
+              editable={!isBackupBusy}
+              placeholder="Senha do backup (mín. 6 caracteres)"
               placeholderTextColor="#64748B"
               value={backupPassword}
               onChangeText={setBackupPassword}
             />
-            <View style={styles.modalButtons}>
-              <TouchableOpacity
-                style={[styles.primaryBtn, { flex: 1, marginRight: 8 }]}
-                onPress={handleBackupAction}
-              >
-                <Text style={styles.primaryBtnText}>Confirmar</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.cancelBtn, { flex: 1 }]}
-                onPress={() => {
-                  setBackupModal(null);
-                  setBackupPassword('');
-                }}
-              >
-                <Text style={styles.primaryBtnText}>{t.cancel}</Text>
-              </TouchableOpacity>
-            </View>
+
+            {isBackupBusy ? (
+              <View style={styles.busyBox}>
+                <ActivityIndicator size="small" color="#38BDF8" />
+                <Text style={styles.busyText}>
+                  {backupModal === 'export'
+                    ? 'Criptografando registros (PBKDF2)...'
+                    : 'Descriptografando e importando...'}
+                </Text>
+              </View>
+            ) : backupModal === 'export' ? (
+              <View style={{ marginTop: 18, gap: 10 }}>
+                <TouchableOpacity
+                  style={styles.primaryBtn}
+                  onPress={() => handleBackupAction('save')}
+                >
+                  <Text style={styles.primaryBtnText}>Salvar na Pasta (Downloads)</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.secondaryBtn}
+                  onPress={() => handleBackupAction('share')}
+                >
+                  <Text style={styles.secondaryBtnText}>Compartilhar Arquivo</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={styles.cancelBtn}
+                  onPress={() => {
+                    setBackupModal(null);
+                    setBackupPassword('');
+                  }}
+                >
+                  <Text style={styles.primaryBtnText}>{t.cancel}</Text>
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <View style={styles.modalButtons}>
+                <TouchableOpacity
+                  style={[styles.primaryBtn, { flex: 1, marginRight: 8 }]}
+                  onPress={() => handleBackupAction('save')}
+                >
+                  <Text style={styles.primaryBtnText}>Escolher Arquivo</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.cancelBtn, { flex: 1 }]}
+                  onPress={() => {
+                    setBackupModal(null);
+                    setBackupPassword('');
+                  }}
+                >
+                  <Text style={styles.primaryBtnText}>{t.cancel}</Text>
+                </TouchableOpacity>
+              </View>
+            )}
           </View>
         </View>
       </Modal>
@@ -590,7 +704,9 @@ const styles = StyleSheet.create({
   lockContainer: { flex: 1, backgroundColor: '#0F172A', justifyContent: 'center', alignItems: 'center', padding: 24 },
   lockTitle: { color: '#F8FAFC', fontSize: 28, fontWeight: '700', marginBottom: 8 },
   lockSub: { color: '#94A3B8', fontSize: 14, marginBottom: 32 },
-  watermarkText: { color: '#475569', fontSize: 11, marginTop: 36 },
+  privacyLinkBtn: { marginTop: 18, paddingVertical: 8, paddingHorizontal: 14 },
+  privacyLinkText: { color: '#38BDF8', fontSize: 13, textDecorationLine: 'underline' },
+  watermarkText: { color: '#475569', fontSize: 11, marginTop: 24 },
   container: { flex: 1, backgroundColor: '#0F172A', paddingHorizontal: 16, paddingTop: 12 },
   header: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
   headerTitle: { color: '#F8FAFC', fontSize: 22, fontWeight: '700' },
@@ -632,8 +748,12 @@ const styles = StyleSheet.create({
   input: { backgroundColor: '#1E293B', color: '#F8FAFC', borderRadius: 10, padding: 12 },
   modalButtons: { flexDirection: 'row', marginTop: 24, marginBottom: 32 },
   primaryBtn: { backgroundColor: '#2563EB', paddingVertical: 14, paddingHorizontal: 20, borderRadius: 10, alignItems: 'center' },
+  secondaryBtn: { backgroundColor: '#0F766E', paddingVertical: 13, paddingHorizontal: 20, borderRadius: 10, alignItems: 'center' },
+  secondaryBtnText: { color: '#ECFEFF', fontWeight: '700', fontSize: 14 },
   cancelBtn: { backgroundColor: '#475569', paddingVertical: 14, paddingHorizontal: 20, borderRadius: 10, alignItems: 'center' },
   primaryBtnText: { color: '#FFF', fontWeight: '700', fontSize: 15 },
+  busyBox: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 10, marginTop: 20, paddingVertical: 12 },
+  busyText: { color: '#38BDF8', fontSize: 13, fontWeight: '600' },
   overlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.75)', justifyContent: 'center', padding: 20 },
   dialog: { backgroundColor: '#1E293B', borderRadius: 14, padding: 20 },
   dialogSub: { color: '#CBD5E1', fontSize: 13, marginBottom: 12 },
