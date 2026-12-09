@@ -9,7 +9,7 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "test": "jest",
-    "precheck": "npm test && npx tsc --noEmit && npx expo export --platform android --no-bytecode --output-dir .tmp-check && rm -rf .tmp-check && npx expo prebuild --platform android --clean && node scripts/fix-kotlin.js && ! grep -rn \"1.9.24\" android/ && (git check-ignore -q android && rm -rf android || true)",
+    "precheck": "npm ci --dry-run && npm test && npx tsc --noEmit && npx expo export --platform android --no-bytecode --output-dir .tmp-check && rm -rf .tmp-check && npx expo prebuild --platform android --clean && node scripts/fix-kotlin.js && ! grep -rn \"1.9.24\" android/ && (git check-ignore -q android && rm -rf android || true)",
     "test:business": "jest src/utils/__tests__",
     "test:security": "jest src/security/__tests__"
   },
